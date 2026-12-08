@@ -634,6 +634,18 @@ body:not(.light-theme) #duelDialog .battle-skill.warrior-battle-skill{color:#8b1
       </label>
       <button class="primary" id="loadTestFileBtn" type="button">Read file</button>
     </div>
+    <details style="margin:10px 0">
+      <summary><strong>Monster Hunt</strong></summary>
+      <div class="test-sheet-linkrow" style="margin-top:8px">
+        <label>Monster Hunt test link (optional)<input id="mhImportLink" type="url" autocomplete="off"></label>
+        <button id="mhRefreshTests" type="button" class="ghost">Refresh Test List</button>
+      </div>
+      <div class="test-sheet-linkrow" style="margin-top:8px">
+        <label>Test for the current group<select id="mhImportTest"><option value="">Refresh the test list</option></select></label>
+        <button id="mhPreviewResults" type="button" class="primary">Preview grades</button>
+      </div>
+      <p id="mhImportStatus" role="status" aria-live="polite"></p>
+    </details>
     <div id="testWorkbookRow" class="test-sheet-map">
       <label>Munkalap<select id="testWorkbookSheet"></select></label>
       <span></span>
@@ -1068,6 +1080,7 @@ function showTestImportColumns(rows,sourceLabel){
   $('#testSheetStatus').textContent=`${sourceLabel}: ${Math.max(0,testSheetRows.length-1)} adatsor betöltve. Válaszd ki a grade és a név/becenév oszlopát.`;
 }
 async function loadTestResultFile(){
+  if(mhImportDraft){for(const key of mhImportDraft.keys)if(testSelections[key])testSelections[key].grade=null;mhReset();renderTestRows();}
   const input=$('#testResultFile'),file=input.files?.[0];
   const status=$('#testSheetStatus');
   $('#testSheetMap').classList.remove('show');
@@ -1170,6 +1183,123 @@ function importTestGrades(){
       .catch(e=>{console.error('Importnapló mentési hiba',e);$('#testSheetStatus').textContent+=' Figyelem: a napló mentése nem sikerült.'});
   }
 }
+const MH_UUID=/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+let mhImportDraft=null,mhImportBusy=false,mhSendBusy=false,mhImportRequest=0;
+function mhGroupKey(s){return String(s??'').normalize('NFC').trim().toLowerCase().replace(/\s+/g,' ').replace(/\s*\.\s*/g,'.')}
+function mhGroupMatches(a,b){
+  const parts=s=>{const k=mhGroupKey(s), m=k.match(/\s*[-–]\s*(20\d{2})\s*[-/]\s*(20\d{2})$/);return m?[k.slice(0,m.index).trim(),m[1]+m[2]]:[k,'']};
+  const [x,xy]=parts(a),[y,yy]=parts(b);
+  return !!x&&x===y&&(!xy||!yy||xy===yy);
+}
+function mhIdFromLink(s){
+  const u=new URL(s);
+  if(u.origin!=='https://chipieambrosia.github.io'||!/^\/neocities_chipieambrosia\/Monster_Hunt\/(index\.html)?$/i.test(u.pathname))throw Error('Use a Monster Hunt test link.');
+  const ids=[...u.searchParams.getAll('caerusia_test'),...u.searchParams.getAll('test')].map(id=>id.toLowerCase());
+  if(!ids.length||ids.some(id=>!MH_UUID.test(id)||id!==ids[0]))throw Error('The link has no single valid test ID.');
+  return ids[0];
+}
+function mhMatch(rows,roster){
+  const byStudent=new Map(), collisions=new Set(), skipped={unmatched:0,ambiguous:0,invalid:0};
+  for(const row of rows){
+    if(!Number.isInteger(row.grade)||row.grade<1||row.grade>5){skipped.invalid++;continue;}
+    const name=testNameKey(row.student_name), nick=testNameKey(row.caerusia_nickname);
+    const matches=k=>k?roster.filter(s=>testNameKey(s.name)===k):[];
+    const a=matches(name), b=matches(nick), candidates=a.length?a:b;
+    if(candidates.length!==1||(a.length&&b.length&&(!b.some(x=>x.key===a[0]?.key)))){skipped[candidates.length||b.length?'ambiguous':'unmatched']++;continue;}
+    const key=candidates[0].key;
+    if(byStudent.has(key)||collisions.has(key)){collisions.add(key);byStudent.delete(key);skipped.ambiguous++;continue;}
+    byStudent.set(key,row.grade);
+  }
+  return {byStudent,skipped,collisions};
+}
+async function mhRequest(action,params){
+  const key=localStorage.getItem('mh_teacher_key');
+  const headers={apikey:'sb_publishable_W6wLDUgLgagLzf3S3Garng_zSGa0xEy'};
+  if(key)headers['x-teacher-key']=key;
+  else{
+    let session;
+    try{session=JSON.parse(localStorage.getItem('sb-'+new URL(SUPABASE_URL).hostname.split('.')[0]+'-auth-token')||'null');}catch{}
+    if(!session?.access_token)throw Error('Open the Monster Hunt teacher view in this browser, then try again.');
+    headers.Authorization='Bearer '+session.access_token;
+  }
+  const qs=new URLSearchParams({action,...params});
+  const response=await fetch(SUPABASE_URL+'/functions/v1/monster-hunt-api?'+qs,{headers,cache:'no-store'});
+  const data=await response.json();
+  if(!response.ok||!data.ok)throw Error(data.error||'Monster Hunt is not available.');
+  return data;
+}
+function mhStatus(message){$('#mhImportStatus').textContent=message}
+function mhReset(){
+  mhImportRequest++;
+  mhImportDraft=null;
+  $('#mhImportLink').value='';
+  $('#mhImportTest').replaceChildren(new Option('Refresh the test list',''));
+  mhStatus('');
+}
+async function mhRefresh(){
+  const stamp=++mhImportRequest,group=$('#groupSelect').value;
+  if(!group)return mhStatus('Choose a group first.');
+  mhStatus('Loading test titles…');
+  try{
+    const data=await mhRequest('caerusia_list_tests',{group_name:group});
+    if(stamp!==mhImportRequest||group!==$('#groupSelect').value)return;
+    const select=$('#mhImportTest');
+    select.replaceChildren(new Option('Choose a test',''));
+    for(const t of data.tests)select.add(new Option(t.title+' · '+String(t.created_at||'').slice(0,10),t.id));
+    mhStatus(data.tests.length+' tests found for '+group+'.');
+  }catch(e){if(stamp===mhImportRequest)mhStatus(e.message);}
+}
+async function mhAlreadyImported(group,id){
+  if((await all('groupLogs')).some(e=>mhGroupKey(e.group)===mhGroupKey(group)&&e.monsterHuntTestId===id))return true;
+  const qs=new URLSearchParams({select:'record_id',record_type:'eq.group_log','payload->>monsterHuntTestId':'eq.'+id,limit:'1'});
+  const response=await fetch(SUPABASE_URL+'/rest/v1/caerusia_history?'+qs,{headers:cloudHeaders(),cache:'no-store'});
+  if(!response.ok)throw Error('Could not check earlier imports. Try again before saving.');
+  return (await response.json()).length>0;
+}
+async function mhPreview(){
+  if(mhImportBusy||mhSendBusy)return;
+  mhImportBusy=true;
+  const stamp=++mhImportRequest,group=$('#groupSelect').value;
+  try{
+    if(!group)throw Error('Choose a group first.');
+    const raw=$('#mhImportLink').value.trim(), id=raw?mhIdFromLink(raw):$('#mhImportTest').value;
+    if(!MH_UUID.test(id))throw Error('Select a test or paste its link.');
+    const data=await mhRequest('caerusia_get_grades',{group_name:group,test_id:id});
+    if(stamp!==mhImportRequest||group!==$('#groupSelect').value||!testResultsDialog.open)return;
+    if(data.test.id!==id||!mhGroupMatches(data.test.group_name,group))throw Error('The test belongs to another group.');
+    const {byStudent,skipped,collisions}=mhMatch(data.grades,students.filter(s=>!absentStudents.has(s.key)));
+    if(!byStudent.size)throw Error('No results could be matched to this group.');
+    const duplicate=await mhAlreadyImported(group,id);
+    if(stamp!==mhImportRequest||group!==$('#groupSelect').value||!testResultsDialog.open)return;
+    if(mhImportDraft)for(const key of mhImportDraft.keys){if(testSelections[key])testSelections[key].grade=null}
+    for(const [key,grade] of byStudent){
+      const x=testSelections[key]||{grade:null,mandolin:false,song:false,gold:false};
+      x.grade=grade;testSelections[key]=x;
+    }
+    testImportFileName='';
+    $('#testNameInput').value=String(data.test.title||'').slice(0,120);
+    mhImportDraft={group,id,keys:new Set(byStudent.keys())};
+    renderTestRows();
+    mhStatus(byStudent.size+' grades ready for review. '+(skipped.unmatched+skipped.invalid+skipped.ambiguous+collisions.size)+' skipped.'+(duplicate?' Already imported: will ask before awarding points again.':' No points awarded yet.'));
+  }catch(e){if(stamp===mhImportRequest)mhStatus(e.message);}
+  finally{mhImportBusy=false;}
+}
+async function mhSendResults(){
+  if(mhSendBusy||mhImportBusy)return;
+  mhSendBusy=true;
+  const button=$('#sendTestResultsBtn');button.disabled=true;
+  try{
+    const draft=mhImportDraft;
+    if(draft){
+      if(draft.group!==$('#groupSelect').value)throw Error('The active group changed. Reopen test results.');
+      const already=await mhAlreadyImported(draft.group,draft.id);
+      if(already&&!window.confirm('This Monster Hunt test was already recorded. Continue and award points again?'))return;
+    }
+    await sendTestResults();
+  }catch(e){mhStatus(e?.message||String(e));}
+  finally{button.disabled=false;mhSendBusy=false;}
+}
+
 function renderTestRows(){const sorted=[...students].filter(s=>!absentStudents.has(s.key)).sort((a,b)=>a.name.localeCompare(b.name,'hu'));$('#testRows').innerHTML=sorted.map(s=>{const x=testSelections[s.key]||{grade:null,mandolin:false,song:false,gold:false};testSelections[s.key]=x;const r=calcTestReward(s,x);return `<div class="test-row" data-key="${encodeURIComponent(s.key)}"><div><strong>${s.name}</strong>${s.character_class?` <span class="badge class-badge">${s.character_class}</span>`:''}</div><div class="grade-buttons">${[1,2,3,4,5].map(g=>`<button type="button" class="grade-btn ${x.grade===g?'active':''}" data-grade="${g}">${g}</button>`).join('')}</div><div class="effect-buttons"><button type="button" class="effect-btn ${x.mandolin?'active':''}" data-effect="mandolin">Mandolin +10% XP</button><button type="button" class="effect-btn ${x.song?'active':''}" data-effect="song">Song +100% XP</button><button type="button" class="effect-btn ${x.gold?'active':''}" data-effect="gold">Touch of Gold +100%</button></div><div class="result-box">${r.xp} XP<br>${r.gold} Gold<small>${x.grade?`${testMode}% • ${x.grade}-es`:'no grade'}</small></div></div>`}).join('');document.querySelectorAll('.test-row').forEach(row=>{const key=decodeURIComponent(row.dataset.key);row.querySelectorAll('[data-grade]').forEach(b=>b.onclick=()=>{testSelections[key].grade=parseInt(b.dataset.grade);renderTestRows()});row.querySelectorAll('[data-effect]').forEach(b=>b.onclick=()=>{const e=b.dataset.effect;testSelections[key][e]=!testSelections[key][e];renderTestRows()})})}
 function askTestSync(count){return new Promise(resolve=>{const dlg=document.createElement('dialog');dlg.className='app-dialog';dlg.innerHTML=`<div class="dialog-head"><div><h2>Szinkronizáljam a szerverrel?</h2><p>${count} dolgozateredmény helyben mentve. A diákok még nem látják a szerveren.</p></div></div><div class="dialog-actions"><button type="button" class="primary" data-sync-yes>Igen, frissítem</button><button type="button" class="ghost" data-sync-no>Még írok, most nem</button></div>`;document.body.appendChild(dlg);const finish=value=>{if(dlg.open)dlg.close();dlg.remove();resolve(value)};dlg.querySelector('[data-sync-yes]').onclick=()=>finish(true);dlg.querySelector('[data-sync-no]').onclick=()=>finish(false);dlg.addEventListener('cancel',e=>{e.preventDefault();finish(false)},{once:true});dlg.showModal()})}
 async function sendTestResults(){
@@ -1191,7 +1321,7 @@ async function sendTestResults(){
  for(const s of students){const b=before[s.key]||{};delta[s.key]={xp:round1((Number(s.xp)||0)-(b.xp||0)),gc:round1((Number(s.gc)||0)-(b.gc||0)),petFood:(Number(s.petFood)||0)-(b.petFood||0)}}
  const pending=JSON.parse(localStorage.getItem('caerusiaPendingTestSync')||'[]');
  pending.push({timestamp,group,delta,eventLines:batchEntries});localStorage.setItem('caerusiaPendingTestSync',JSON.stringify(pending));
- await put('groupLogs',{cloud_id:'test_'+Date.now()+'_'+Math.random().toString(36).slice(2),group,timestamp,category:'TEST_BATCH',title:`${testMode}% test`,mode:testMode,filename:testImportFileName||'',testName:$('#testNameInput').value.trim(),count,results:batchResults,entries:batchEntries});
+ await put('groupLogs',{cloud_id:'test_'+Date.now()+'_'+Math.random().toString(36).slice(2),group,timestamp,category:'TEST_BATCH',title:`${testMode}% test`,mode:testMode,filename:testImportFileName||'',testName:$('#testNameInput').value.trim(),...(mhImportDraft?{monsterHuntTestId:mhImportDraft.id}:{}),count,results:batchResults,entries:batchEntries});
  saveDraft();render();testResultsDialog.close();$('#testNameInput').value='';testSelections={};
  if(await askTestSync(count)){
   statusEl.textContent='Dolgozateredmények szinkronizálása…';
@@ -1406,7 +1536,7 @@ async function showGroupLog(){const group=$('#groupSelect').value;const items=(a
 $('#duelLogBtn').onclick=showDuelLog;$('#duelLogCloseBtn').onclick=()=>duelLogDialog.close();$('#groupLogBtn').onclick=showGroupLog;$('#groupLogCloseBtn').onclick=()=>groupLogDialog.close();
 $('#loadTestFileBtn').onclick=loadTestResultFile;$('#loadWorkbookSheetBtn').onclick=loadSelectedWorkbookSheet;$('#testWorkbookSheet').onchange=loadSelectedWorkbookSheet;
 $('#importTestGradesBtn').onclick=importTestGrades;$('#showTestImportLogBtn').onclick=showTestImportLog;$('#closeTestImportLogBtn').onclick=()=>$('#testImportLogDialog').close();
-$('#testResultsBtn').onclick=()=>{testSelections={};testMode=100;$('#test100Btn').classList.add('active');$('#test200Btn').classList.remove('active');renderTestRows();testResultsDialog.showModal()};$('#testResultsCloseBtn').onclick=()=>testResultsDialog.close();$('#test100Btn').onclick=()=>{testMode=100;$('#test100Btn').classList.add('active');$('#test200Btn').classList.remove('active');renderTestRows()};$('#test200Btn').onclick=()=>{testMode=200;$('#test200Btn').classList.add('active');$('#test100Btn').classList.remove('active');renderTestRows()};$('#sendTestResultsBtn').onclick=sendTestResults;
+$('#testResultsBtn').onclick=()=>{mhReset();testSelections={};testMode=100;$('#test100Btn').classList.add('active');$('#test200Btn').classList.remove('active');renderTestRows();testResultsDialog.showModal()};$('#testResultsCloseBtn').onclick=()=>testResultsDialog.close();$('#test100Btn').onclick=()=>{testMode=100;$('#test100Btn').classList.add('active');$('#test200Btn').classList.remove('active');renderTestRows()};$('#test200Btn').onclick=()=>{testMode=200;$('#test200Btn').classList.add('active');$('#test100Btn').classList.remove('active');renderTestRows()};$('#sendTestResultsBtn').onclick=mhSendResults;$('#mhRefreshTests').onclick=mhRefresh;$('#mhPreviewResults').onclick=mhPreview;
 
 $('#clansBtn').onclick=async()=>{await renderClans();clansDialog.showModal()};
 $('#historyBtn').onclick=async()=>{await refreshHistoryFromCloud();const items=(await all('lessons')).filter(l=>l.group===$('#groupSelect').value).sort((a,b)=>(b.id||0)-(a.id||0));$('#historyList').innerHTML=items.length?items.map(l=>`<details class="history-item"><summary>${new Date(l.closed_at).toLocaleString('hu-HU')} ${l.angel?'• '+l.angel:''}</summary><pre>${l.notes?'Meggradezés: '+l.notes+'\n':''}${(l.events||[]).join('\n')}</pre></details>`).join(''):'<p>Még nincs lezárt óra.</p>';historyDialog.showModal()};
